@@ -11,8 +11,6 @@ captures/
 web/node_modules/
 web/dist/
 RaspberyPiImage/
-.serena/
-.cursor/
 __pycache__/
 *.pyc
 *.pyo

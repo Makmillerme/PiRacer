@@ -1,0 +1,20 @@
+---
+description: Always use Serena MCP for this PiRacer project (project-only)
+alwaysApply: true
+---
+
+# Serena is mandatory in PiRacer
+
+This rule applies only to `d:\\Project\\myprog\\PiRacer`. Do not treat it as a global Cursor rule.
+
+## Required workflow
+
+- Before coding or diagnostics: call `user-serena` `initial_instructions` if the session id is not in context, then `activate_project` with path `d:\\Project\\myprog\\PiRacer`.
+- Use Serena for symbol search, file edits, refactors (`replace_symbol_body`, `rename_symbol`, `safe_delete_symbol`, `replace_content`), and project memories.
+- Do not refactor by raw file rewrite when a Serena symbol/refactor tool can do it.
+- After every completed task: `write_memory` (or `edit_memory`) with what changed, current hardware/SSH state, next step, and blockers.
+- Start later sessions with `list_memories` / `read_memory` for `project-overview`, `current-status`, and `next-steps`.
+
+## Project facts to keep in memories
+
+Waveshare PiRacer + Raspberry Pi 4 + DonkeyCar. Host is Windows 11 PowerShell. No microSD reader. Never invent passwords, never brute-force SSH, never flash a random OS image.
