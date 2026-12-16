@@ -1,14 +1,27 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   buildDriveCmd,
+  defaultColorSettings,
+  defaultLineSettings,
   powerToPct,
+  type CamSettings,
+  type ColorSettings,
   type DriveMode,
+  type LineSettings,
   type SharedSettings,
 } from '../lib/drive'
 
 type Pressed = Set<string>
 
 type SoundUi = { duty: number; dither_hz: number }
+
+const defaultCam = (): CamSettings => ({
+  w: 480,
+  h: 360,
+  fps: 30,
+  quality: 52,
+  zoom: 1,
+})
 
 async function postSettings(patch: Record<string, unknown>) {
   const r = await fetch('/settings', {
@@ -24,7 +37,11 @@ export function useDrive() {
   const [power, setPowerLocal] = useState(90)
   const [stopCm, setStopCmLocal] = useState(35)
   const [mode, setModeLocal] = useState<DriveMode>('manual')
+  const [aiRunning, setAiRunningLocal] = useState(false)
   const [sound, setSound] = useState<SoundUi>({ duty: 0.17, dither_hz: 250 })
+  const [cam, setCam] = useState<CamSettings>(defaultCam)
+  const [color, setColor] = useState<ColorSettings>(defaultColorSettings)
+  const [line, setLine] = useState<LineSettings>(defaultLineSettings)
   const [status, setStatus] = useState('connecting…')
   const [live, setLive] = useState('t=0 s=0')
   const pressed = useRef<Pressed>(new Set())
@@ -37,8 +54,26 @@ export function useDrive() {
       const cm = Math.round(Number(s.stop_cm) / 5) * 5
       setStopCmLocal(Math.max(20, Math.min(60, cm)))
     }
-    if (s.mode === 'manual' || s.mode === 'line') {
+    if (s.mode === 'manual' || s.mode === 'color' || s.mode === 'line') {
       setModeLocal(s.mode)
+    }
+    if (s.ai_running != null) setAiRunningLocal(Boolean(s.ai_running))
+    if (s.cam && typeof s.cam === 'object') {
+      setCam({
+        w: Number(s.cam.w) || 480,
+        h: Number(s.cam.h) || 360,
+        fps: Number(s.cam.fps) || 30,
+        quality: Number(s.cam.quality) || 52,
+        zoom: Number(s.cam.zoom) || 1,
+        sizes: s.cam.sizes,
+        fps_choices: s.cam.fps_choices,
+      })
+    }
+    if (s.color && typeof s.color === 'object') {
+      setColor({ ...defaultColorSettings(), ...s.color })
+    }
+    if (s.line && typeof s.line === 'object') {
+      setLine({ ...defaultLineSettings(), ...s.line })
     }
     if (s.sound && typeof s.sound === 'object') {
       setSound({
@@ -83,7 +118,12 @@ export function useDrive() {
     [send],
   )
 
-  const setPower = useCallback(
+  const setPower = useCallback((n: number) => {
+    const pct = Math.max(10, Math.min(100, Math.round(n / 10) * 10))
+    setPowerLocal(pct)
+  }, [])
+
+  const commitPower = useCallback(
     (n: number) => {
       const pct = Math.max(10, Math.min(100, Math.round(n / 10) * 10))
       setPowerLocal(pct)
@@ -108,7 +148,18 @@ export function useDrive() {
   const setMode = useCallback(
     (m: DriveMode) => {
       setModeLocal(m)
-      void postSettings({ mode: m })
+      setAiRunningLocal(false)
+      void postSettings({ mode: m, ai_running: false })
+        .then(applyShared)
+        .catch(() => undefined)
+    },
+    [applyShared],
+  )
+
+  const setAiRunning = useCallback(
+    (running: boolean) => {
+      setAiRunningLocal(running)
+      void postSettings({ ai_running: running })
         .then(applyShared)
         .catch(() => undefined)
     },
@@ -122,6 +173,49 @@ export function useDrive() {
         applyShared(j)
       } catch {
         /* ignore */
+      }
+    },
+    [applyShared],
+  )
+
+  const saveCam = useCallback(
+    async (patch: Partial<CamSettings>) => {
+      try {
+        const j = await postSettings({ cam: patch })
+        applyShared(j)
+        setStatus(
+          `cam ${j.cam?.w || '?'}×${j.cam?.h || '?'} @${j.cam?.fps || '?'} z${j.cam?.zoom || '?'} q${j.cam?.quality || '?'}`,
+        )
+      } catch {
+        setStatus('cam FAIL')
+      }
+    },
+    [applyShared],
+  )
+
+  const saveColor = useCallback(
+    async (patch: Partial<ColorSettings>) => {
+      try {
+        const j = await postSettings({ color: patch })
+        applyShared(j)
+        setStatus(`color ${j.color?.preset || 'custom'}`)
+      } catch {
+        setStatus('color FAIL')
+      }
+    },
+    [applyShared],
+  )
+
+  const saveLine = useCallback(
+    async (patch: Partial<LineSettings>) => {
+      try {
+        const j = await postSettings({ line: patch })
+        applyShared(j)
+        setStatus(
+          `line scan ${Math.round((j.line?.scan_y || 0) * 100)}% h=${Math.round((j.line?.scan_h || 0) * 100)}%`,
+        )
+      } catch {
+        setStatus('line FAIL')
       }
     },
     [applyShared],
@@ -274,12 +368,21 @@ export function useDrive() {
   return {
     power,
     setPower,
+    commitPower,
     stopCm,
     setStopCm,
     mode,
     setMode,
+    aiRunning,
+    setAiRunning,
     sound,
     saveSound,
+    cam,
+    saveCam,
+    color,
+    saveColor,
+    line,
+    saveLine,
     applyShared,
     status,
     setStatus,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PiRacer floor control: fast MJPEG + manual WASD + black-line mode."""
+"""PiRacer floor control: fast MJPEG + manual WASD + color follow + Donkey-style line."""
 from __future__ import annotations
 
 import base64
@@ -33,7 +33,10 @@ import cv2
 import numpy as np
 
 from piracer_drv8870 import PiRacerDRV8870
+import color_follow
 import line_follow
+
+VALID_MODES = ("manual", "color", "line")
 
 HOST = "0.0.0.0"
 PORT = 8088
@@ -47,9 +50,24 @@ CONTROL_HZ = 50
 VISION_HZ = 40
 STEER_LIMIT = 0.90  # pre-clip; final endstops in piracer_drv8870 (L0.72 / R0.90)
 LINE_POWER_FLOOR = 0.70  # LINE never below 70% motor
+# Autonomous (COLOR/LINE/turn test): fixed motor power — ignore UI slider
+# COLOR/LINE/turn use MAN power slider (state["power"]), not a fixed ceiling
+# Ackermann pivot timing reference at current MAN power + max steer
+TURN_S_PER_90 = 1.15
+TURN_PAUSE_S = 0.85  # brake window between FWD↔REV (reverse interlock)
+TURN_DEGREES = (90, 180, 270, 360)
 # Manual pad: if no cmd refresh, cut motors (lost pointerup / dropped WS frame)
 PAD_STALE_S = 0.35
-HOLD_LOCK_MAX_S = 5.0
+HOLD_LOCK_MAX_S = 12.0
+
+CAM_SIZE_CHOICES = (
+    (320, 240),
+    (480, 360),
+    (640, 480),
+    (800, 600),
+    (1280, 720),
+)
+CAM_FPS_CHOICES = (10, 15, 20, 24, 30)
 
 DEFAULT_POWER = 0.85
 BATT_V_EMPTY = 9.6
@@ -82,7 +100,7 @@ html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,
   <div style="display:flex;gap:12px">
     <button class="btn" id="btnQ" type="button" style="width:56px;height:56px;font-size:20px">Q</button>
     <button class="btn" id="btnE" type="button" style="width:56px;height:56px;font-size:20px">E</button>
-  </div>
+    </div>
   <div style="display:flex;gap:12px">
     <button class="btn" data-k="a">A</button><button class="btn" data-k="d">D</button>
   </div>
@@ -99,8 +117,8 @@ function down(k){pressed.add(k);cmd();} function up(k){pressed.delete(k);cmd();}
 document.querySelectorAll('[data-k]').forEach(el=>{const k=el.getAttribute('data-k');
   el.onpointerdown=e=>{e.preventDefault();down(k)}; el.onpointerup=e=>{e.preventDefault();up(k)};
   el.onpointercancel=e=>{e.preventDefault();up(k)};});
-document.getElementById('mode').onclick=()=>{mode=mode==='manual'?'line':'manual';
-  document.getElementById('mode').textContent=mode==='line'?'LINE':'MAN';
+document.getElementById('mode').onclick=()=>{mode=mode==='manual'?'color':(mode==='color'?'line':'manual');
+  document.getElementById('mode').textContent=mode==='line'?'LINE':(mode==='color'?'COLOR':'MAN');
   fetch('/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode})});};
 document.getElementById('btnQ').onclick=e=>{e.preventDefault();sendRaw('q=1');};
 document.getElementById('btnE').onclick=e=>{e.preventDefault();sendRaw('e=1');};
@@ -121,7 +139,7 @@ function wsConnect(){ws=new WebSocket((location.protocol==='https:'?'wss:':'ws:'
   ws.onclose=()=>setTimeout(wsConnect,500);} wsConnect();
 setInterval(async()=>{try{const j=await(await fetch('/status')).json();
   net.innerHTML='BAT '+(j.batt_pct??'--')+'%<br/>'+j.ip+'<br/>WiFi '+(j.ssid||'?');
-  if(j.mode){mode=j.mode; document.getElementById('mode').textContent=mode==='line'?'LINE':'MAN';}
+  if(j.mode){mode=j.mode; document.getElementById('mode').textContent=mode==='line'?'LINE':(mode==='color'?'COLOR':'MAN');}
   const sl=j.steer_lock||'';
   lockEl.textContent=sl==='left'?'SERVO LOCK ← Q':(sl==='right'?'SERVO LOCK → E':'');
   const q=document.getElementById('btnQ'), ee=document.getElementById('btnE');
@@ -144,12 +162,27 @@ class StreamingOutput:
 
 
 output = StreamingOutput()
-car_lock = threading.Lock()
+car_lock = threading.RLock()  # reentrant: apply_settings/apply_cmd may save while holding
 car: PiRacerDRV8870 | None = None
 oled = None
 battery = None
 latest_bgr: np.ndarray | None = None
 frame_lock = threading.Lock()
+picam2_ref: Picamera2 | None = None
+cam_apply_lock = threading.Lock()
+_cam_need_size = False
+_cam_need_controls = False
+
+
+def _default_cam() -> dict:
+    return {
+        "w": CAM_W,
+        "h": CAM_H,
+        "fps": CAM_FPS,
+        "quality": STREAM_JPEG_Q,
+        "zoom": 1.0,  # 1=wide FOV, >1 = digital zoom in
+    }
+
 
 state = {
     "ip": "?",
@@ -157,7 +190,10 @@ state = {
     "ssid": "?",
     "batt_pct": None,
     "power": DEFAULT_POWER,
-    "mode": "manual",  # manual | line
+    "mode": "manual",  # manual | color | line
+    "cam": _default_cam(),
+    "color": color_follow.default_color_cfg(),
+    "line": line_follow.default_line_cfg(),
     "user_throttle": 0.0,
     "user_steer": 0.0,
     "actual_throttle": 0.0,
@@ -172,6 +208,16 @@ state = {
     "line_angle": 0.0,
     "line_box": None,
     "line_corners": None,
+    "color_ok": False,
+    "color_seen": False,
+    "color_area": 0.0,
+    "color_err": 0.0,
+    "color_box": None,
+    "color_phase": "idle",
+    "search_side": None,
+    "pad_rev_override": False,
+    "ai_running": False,  # COLOR/LINE: detect+overlay always; motors only when True
+    "turn_s_per_90": TURN_S_PER_90,
     "vision_hz": 0.0,
 }
 
@@ -222,13 +268,11 @@ def current_wifi_ssid() -> str:
         if cmd[0] == "iwgetid":
             return out[:21]
         if "GENERAL.CONNECTION" in cmd:
-            # nmcli device show → GENERAL.CONNECTION:MTruck
             for line in out.splitlines():
                 if "GENERAL.CONNECTION" in line or line.startswith("GENERAL.CONNECTION:"):
                     val = line.split(":", 1)[-1].strip()
                     if val and val.lower() not in ("--", "unknown"):
                         return val[:21]
-            # sometimes -t prints only the value
             if ":" not in out and out.lower() not in ("--", "unknown"):
                 return out[:21]
             continue
@@ -320,6 +364,37 @@ def boot_self_test(vehicle: PiRacerDRV8870) -> None:
         logging.warning("boot self-test: wifi chirp failed: %s", exc)
 
 
+def _clamp_cam(raw: dict | None) -> dict:
+    cam = _default_cam()
+    if not isinstance(raw, dict):
+        return cam
+    try:
+        w = int(raw.get("w", cam["w"]))
+        h = int(raw.get("h", cam["h"]))
+    except Exception:
+        w, h = cam["w"], cam["h"]
+    if (w, h) not in CAM_SIZE_CHOICES:
+        # pick nearest by width
+        w, h = min(CAM_SIZE_CHOICES, key=lambda s: abs(s[0] - w))
+    try:
+        fps = int(raw.get("fps", cam["fps"]))
+    except Exception:
+        fps = cam["fps"]
+    if fps not in CAM_FPS_CHOICES:
+        fps = min(CAM_FPS_CHOICES, key=lambda x: abs(x - fps))
+    try:
+        quality = int(raw.get("quality", cam["quality"]))
+    except Exception:
+        quality = cam["quality"]
+    quality = max(30, min(90, quality))
+    try:
+        zoom = float(raw.get("zoom", cam["zoom"]))
+    except Exception:
+        zoom = cam["zoom"]
+    zoom = max(1.0, min(2.5, round(zoom * 10) / 10))
+    return {"w": w, "h": h, "fps": fps, "quality": quality, "zoom": zoom}
+
+
 def load_drive_settings() -> None:
     try:
         raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
@@ -335,18 +410,100 @@ def load_drive_settings() -> None:
             except Exception:
                 pass
         m = str(raw.get("mode", "")).strip().lower()
-        if m in ("manual", "line"):
+        if m in VALID_MODES:
             state["mode"] = m
         elif m in ("ai", "roam"):
             state["mode"] = "manual"
+        if "cam" in raw:
+            state["cam"] = _clamp_cam(raw.get("cam"))
+        if "color" in raw:
+            state["color"] = color_follow.clamp_color_cfg(raw.get("color"))
+        if "line" in raw:
+            state["line"] = line_follow.clamp_line_cfg(raw.get("line"))
+        if "turn_s_per_90" in raw:
+            try:
+                state["turn_s_per_90"] = max(
+                    0.4, min(3.0, float(raw["turn_s_per_90"]))
+                )
+            except Exception:
+                pass
 
 
 def save_drive_settings() -> None:
     try:
-        payload = {"power": state.get("power"), "mode": state.get("mode")}
-        SETTINGS_PATH.write_text(json.dumps(payload), encoding="utf-8")
+        with car_lock:
+            payload = {
+                "power": state.get("power"),
+                "mode": state.get("mode"),
+                "cam": dict(state.get("cam") or _default_cam()),
+                "color": dict(state.get("color") or color_follow.default_color_cfg()),
+                "line": dict(state.get("line") or line_follow.default_line_cfg()),
+                "turn_s_per_90": float(state.get("turn_s_per_90") or TURN_S_PER_90),
+            }
+        SETTINGS_PATH.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     except Exception:
         pass
+
+
+def _cam_public_unlocked() -> dict:
+    cam = dict(state.get("cam") or _default_cam())
+    cam["sizes"] = [{"w": w, "h": h, "label": f"{w}×{h}"} for w, h in CAM_SIZE_CHOICES]
+    cam["fps_choices"] = list(CAM_FPS_CHOICES)
+    return cam
+
+
+def _cam_public() -> dict:
+    with car_lock:
+        return _cam_public_unlocked()
+
+
+def _apply_scaler_zoom(picam2: Picamera2, zoom: float) -> None:
+    """Digital zoom via ScalerCrop. 1.0 = full FOV, 2.0 ≈ 2× closer."""
+    zoom = max(1.0, min(2.5, float(zoom)))
+    full = picam2.camera_properties.get("ScalerCropMaximum")
+    if not full or len(full) < 4:
+        return
+    fx, fy, fw, fh = [int(v) for v in full]
+    if fw < 16 or fh < 16:
+        return
+    cw = max(16, int(fw / zoom)) & ~1
+    ch = max(16, int(fh / zoom)) & ~1
+    cx = fx + max(0, (fw - cw) // 2)
+    cy = fy + max(0, (fh - ch) // 2)
+    picam2.set_controls({"ScalerCrop": (cx, cy, cw, ch)})
+
+
+def _apply_cam_controls(picam2: Picamera2, cam: dict) -> None:
+    try:
+        picam2.set_controls({"FrameRate": float(cam["fps"])})
+    except Exception as exc:
+        logging.warning("FrameRate set failed: %s", exc)
+    try:
+        _apply_scaler_zoom(picam2, float(cam["zoom"]))
+    except Exception as exc:
+        logging.warning("ScalerCrop zoom failed: %s", exc)
+
+
+def _reconfigure_cam_size(picam2: Picamera2, cam: dict) -> None:
+    picam2.stop()
+    cfg = picam2.create_video_configuration(
+        # BGR888 = native OpenCV order (RGB888 on Pi often looks R↔B swapped)
+        main={"size": (int(cam["w"]), int(cam["h"])), "format": "BGR888"},
+        controls={"FrameRate": float(cam["fps"])},
+        buffer_count=2,
+        transform=Transform(hflip=True, vflip=True),
+    )
+    picam2.configure(cfg)
+    picam2.start()
+    _apply_cam_controls(picam2, cam)
+    logging.info(
+        "camera reconfigured %sx%s@%s zoom=%.1f q=%s",
+        cam["w"],
+        cam["h"],
+        cam["fps"],
+        cam["zoom"],
+        cam["quality"],
+    )
 
 
 def parse_drive_cmd(raw: str) -> tuple[float, float, bool, str | None]:
@@ -397,28 +554,31 @@ def apply_cmd(raw: str) -> str:
             state["user_throttle"] = 0.0
             state["user_steer"] = 0.0
             state["steer_lock"] = None
-            if mode == "line":
+            state["pad_rev_override"] = False
+            state["ai_running"] = False
+            if mode in ("line", "color"):
                 state["mode"] = "manual"
                 save_drive_settings()
             return "ok STOP"
         state["brake"] = False
-        # In line mode, pad only allowed for reverse / emergency steer nudge
-        if mode == "line":
+        # In color/line mode, pad only allowed for reverse / emergency steer nudge
+        if mode in ("line", "color"):
             if thr < 0:
+                state["pad_rev_override"] = True
                 state["user_throttle"] = thr
                 state["user_steer"] = st
-            # ignore forward pad — vision owns forward
             elif abs(thr) < 1e-6 and abs(st) > 1e-6:
                 state["user_steer"] = st
             elif abs(thr) < 1e-6:
-                # Pad release — clear reverse/steer override (was sticky after S up)
+                state["pad_rev_override"] = False
                 if float(state.get("user_throttle") or 0.0) < 0:
                     state["user_throttle"] = 0.0
                 if abs(st) < 1e-6:
                     state["user_steer"] = 0.0
                 elif abs(st) > 1e-6:
                     state["user_steer"] = st
-            return f"ok LINE-PAD t={thr:+.2f} s={st:+.2f}"
+            tag = "COLOR-PAD" if mode == "color" else "LINE-PAD"
+            return f"ok {tag} t={thr:+.2f} s={st:+.2f}"
         state["user_throttle"] = thr
         state["user_steer"] = st
         return f"ok MAN t={thr:+.2f} s={st:+.2f}"
@@ -441,6 +601,7 @@ def _hold_lock_active() -> bool:
 
 
 def apply_settings_patch(patch: dict) -> dict:
+    global _cam_need_size, _cam_need_controls
     with car_lock:
         if "power" in patch:
             try:
@@ -454,12 +615,65 @@ def apply_settings_patch(patch: dict) -> dict:
             m = str(patch["mode"]).strip().lower()
             if m in ("ai", "roam"):
                 m = "manual"
-            if m in ("manual", "line"):
+            if m in VALID_MODES:
+                prev_m = state.get("mode")
                 state["mode"] = m
+                state["pad_rev_override"] = False
+                # Selecting AI mode arms settings UI but does not drive until Start
+                if m != prev_m:
+                    state["ai_running"] = False
                 if m == "manual":
                     state["user_throttle"] = 0.0
-        save_drive_settings()
-        out = {"power": state["power"], "mode": state["mode"]}
+                    state["user_steer"] = 0.0
+                    state["ai_running"] = False
+        if "ai_running" in patch:
+            try:
+                want = bool(patch["ai_running"])
+            except Exception:
+                want = False
+            if state.get("mode") in ("color", "line"):
+                state["ai_running"] = want
+                if want:
+                    state["brake"] = False
+                else:
+                    state["user_throttle"] = 0.0
+                    state["user_steer"] = 0.0
+            else:
+                state["ai_running"] = False
+        if "cam" in patch and isinstance(patch.get("cam"), dict):
+            prev = dict(state.get("cam") or _default_cam())
+            nxt = _clamp_cam({**prev, **patch["cam"]})
+            state["cam"] = nxt
+            if (nxt["w"], nxt["h"]) != (prev["w"], prev["h"]):
+                _cam_need_size = True
+            if nxt["fps"] != prev["fps"] or abs(float(nxt["zoom"]) - float(prev["zoom"])) > 1e-6:
+                _cam_need_controls = True
+            # quality applied live in camera_loop
+        if "color" in patch and isinstance(patch.get("color"), dict):
+            prev_c = dict(state.get("color") or color_follow.default_color_cfg())
+            state["color"] = color_follow.clamp_color_cfg({**prev_c, **patch["color"]})
+        if "line" in patch and isinstance(patch.get("line"), dict):
+            prev_l = dict(state.get("line") or line_follow.default_line_cfg())
+            state["line"] = line_follow.clamp_line_cfg({**prev_l, **patch["line"]})
+        if "turn_s_per_90" in patch:
+            try:
+                state["turn_s_per_90"] = max(
+                    0.4, min(3.0, float(patch["turn_s_per_90"]))
+                )
+            except Exception:
+                pass
+        out = {
+            "power": state["power"],
+            "mode": state["mode"],
+            "ai_running": bool(state.get("ai_running")),
+            "ai_drive_power": float(state.get("power") or DEFAULT_POWER),
+            "turn_s_per_90": float(state.get("turn_s_per_90") or TURN_S_PER_90),
+            "cam": _cam_public_unlocked(),
+            "color": dict(state.get("color") or color_follow.default_color_cfg()),
+            "line": dict(state.get("line") or line_follow.default_line_cfg()),
+            "color_presets": list(color_follow.PRESET_NAMES),
+        }
+    save_drive_settings()
     sound_patch = patch.get("sound") if isinstance(patch.get("sound"), dict) else None
     if sound_patch:
         out["sound"] = save_sound_cfg(sound_patch)
@@ -468,22 +682,63 @@ def apply_settings_patch(patch: dict) -> dict:
     return out
 
 
+def settings_payload() -> dict:
+    with car_lock:
+        out = {
+            "power": state.get("power"),
+            "mode": state.get("mode"),
+            "ai_running": bool(state.get("ai_running")),
+            "ai_drive_power": float(state.get("power") or DEFAULT_POWER),
+            "turn_s_per_90": float(state.get("turn_s_per_90") or TURN_S_PER_90),
+            "cam": _cam_public_unlocked(),
+            "color": dict(state.get("color") or color_follow.default_color_cfg()),
+            "line": dict(state.get("line") or line_follow.default_line_cfg()),
+            "color_presets": list(color_follow.PRESET_NAMES),
+        }
+    out["sound"] = load_sound_cfg()
+    return out
+
+
 def camera_loop(picam2: Picamera2, stop_evt: threading.Event) -> None:
     """Capture → optional line overlay → JPEG stream. Also publishes BGR for vision."""
-    global latest_bgr
-    encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), STREAM_JPEG_Q]
+    global latest_bgr, _cam_need_size, _cam_need_controls
     while not stop_evt.is_set():
+        with cam_apply_lock:
+            do_size = _cam_need_size
+            do_ctrl = _cam_need_controls
+            if do_size or do_ctrl:
+                _cam_need_size = False
+                _cam_need_controls = False
+                with car_lock:
+                    cam = dict(state.get("cam") or _default_cam())
+                try:
+                    if do_size:
+                        _reconfigure_cam_size(picam2, cam)
+                    else:
+                        _apply_cam_controls(picam2, cam)
+                except Exception:
+                    logging.exception("camera apply failed")
+                    time.sleep(0.05)
+                    continue
+
         try:
-            rgb = picam2.capture_array("main")
+            # Picamera2 "BGR888"/"RGB888" channel order is unreliable on this
+            # OV5647 stack — empirically buffers are RGB memory order, while
+            # OpenCV imencode/HSV expect BGR. Always swap R↔B once.
+            raw = picam2.capture_array("main")
+            bgr = raw[:, :, ::-1].copy()
         except Exception:
             time.sleep(0.01)
             continue
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         with frame_lock:
             latest_bgr = bgr
         with car_lock:
             mode = state.get("mode")
-            dbg = line_follow.LineResult(
+            q = int((state.get("cam") or {}).get("quality") or STREAM_JPEG_Q)
+            line_cfg = line_follow.cfg_from_dict(
+                state.get("line") or line_follow.default_line_cfg()
+            )
+            line_dbg = line_follow.LineResult(
                 ok=bool(state.get("line_ok")),
                 steer=float(state.get("actual_steer") or 0.0),
                 throttle=float(state.get("actual_throttle") or 0.0),
@@ -499,30 +754,61 @@ def camera_loop(picam2: Picamera2, stop_evt: threading.Event) -> None:
             )
             if state.get("line_box"):
                 x, y, bw, bh = state["line_box"]
-                dbg.cx = x + bw * 0.5
-                dbg.cy = y + bh * 0.5
+                line_dbg.cx = x + bw * 0.5
+                line_dbg.cy = y + bh * 0.5
+            color_dbg = color_follow.ColorResult(
+                ok=bool(state.get("color_ok")),
+                seen=bool(state.get("color_seen")),
+                steer=float(state.get("actual_steer") or 0.0),
+                throttle=float(state.get("actual_throttle") or 0.0),
+                err=float(state.get("color_err") or 0.0),
+                area=float(state.get("color_area") or 0.0),
+                cx=None,
+                cy=None,
+                box=state.get("color_box"),
+                phase=str(state.get("color_phase") or "idle"),
+                search_side=state.get("search_side"),
+            )
+            if state.get("color_box"):
+                x, y, bw, bh = state["color_box"]
+                color_dbg.cx = x + bw * 0.5
+                color_dbg.cy = y + bh * 0.5
         view = bgr
         if mode == "line":
-            view = line_follow.draw_target(view, dbg)
+            view = line_follow.draw_target(view, line_dbg, line_cfg)
+        elif mode == "color":
+            view = color_follow.draw_target(view, color_dbg)
+        # manual: full FOV, no ROI overlay
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), max(30, min(90, q))]
         ok, buf = cv2.imencode(".jpg", view, encode_params)
         if ok:
             output.set_frame(buf.tobytes())
 
 
 def vision_loop(stop_evt: threading.Event) -> None:
-    """Line analysis only — never writes PCA. Runs as fast as frames allow."""
+    """Color / line analysis — never writes PCA. control_loop owns I2C."""
     dt = 1.0 / VISION_HZ
     last_hz_t = time.monotonic()
     frames = 0
-    tracker = line_follow.LineTracker()
+    line_tracker = line_follow.LineTracker()
+    color_tracker = color_follow.ColorTracker()
+    last_mode = "manual"
     while not stop_evt.is_set():
         t0 = time.monotonic()
         with car_lock:
             mode = state.get("mode") or "manual"
-        if mode != "line":
-            tracker.reset()
+            running = bool(state.get("ai_running"))
+            color_cfg_d = dict(state.get("color") or color_follow.default_color_cfg())
+            line_cfg_d = dict(state.get("line") or line_follow.default_line_cfg())
+        if mode != last_mode:
+            line_tracker.reset()
+            color_tracker.reset()
+            last_mode = mode
+        if mode not in ("line", "color"):
             with car_lock:
                 state["line_ok"] = False
+                state["color_ok"] = False
+                state["color_phase"] = "idle"
             time.sleep(0.05)
             continue
         with frame_lock:
@@ -530,26 +816,55 @@ def vision_loop(stop_evt: threading.Event) -> None:
         if frame is None:
             time.sleep(0.005)
             continue
-        res = tracker.update(frame)
-        with car_lock:
-            state["line_ok"] = bool(res.ok)
-            state["line_seen"] = bool(res.seen)
-            state["line_err"] = float(res.err)
-            state["line_curve"] = float(res.curve)
-            state["line_angle"] = float(res.angle_deg)
-            state["line_box"] = res.box
-            state["line_corners"] = (
-                None if res.corners is None else res.corners.copy()
-            )
-            # Vision sets intent; control_loop writes I2C
-            if not state.get("brake"):
-                if res.ok:
-                    state["user_throttle"] = float(res.throttle)
-                    state["user_steer"] = float(res.steer)
-                else:
-                    # FAR / LOST — no drive, center wheels (no twitch)
-                    state["user_throttle"] = 0.0
-                    state["user_steer"] = 0.0
+        if mode == "line":
+            line_tracker.set_cfg(line_follow.cfg_from_dict(line_cfg_d))
+            res = line_tracker.update(frame)
+            with car_lock:
+                state["line_ok"] = bool(res.ok)
+                state["line_seen"] = bool(res.seen)
+                state["line_err"] = float(res.err)
+                state["line_curve"] = float(res.curve)
+                state["line_angle"] = float(res.angle_deg)
+                state["line_box"] = res.box
+                state["line_corners"] = None
+                state["color_ok"] = False
+                state["color_phase"] = "idle"
+                if not running:
+                    if not state.get("pad_rev_override"):
+                        state["user_throttle"] = 0.0
+                        state["user_steer"] = 0.0
+                elif not state.get("brake") and not state.get("pad_rev_override"):
+                    if res.ok:
+                        state["user_throttle"] = float(res.throttle)
+                        state["user_steer"] = float(res.steer)
+                    else:
+                        state["user_throttle"] = 0.0
+                        state["user_steer"] = 0.0
+        else:
+            # COLOR: always detect for overlay; search FSM only when running
+            color_tracker.set_cfg(color_follow.cfg_from_dict(color_cfg_d))
+            if running:
+                cres = color_tracker.update(frame)
+            else:
+                color_tracker.reset()
+                cres = color_follow.detect_blob(frame, color_tracker.cfg)
+                cres.phase = "armed" if cres.ok else "idle"
+            with car_lock:
+                state["color_ok"] = bool(cres.ok)
+                state["color_seen"] = bool(cres.seen)
+                state["color_area"] = float(cres.area)
+                state["color_err"] = float(cres.err)
+                state["color_box"] = cres.box
+                state["color_phase"] = cres.phase
+                state["search_side"] = cres.search_side
+                state["line_ok"] = False
+                if not running:
+                    if not state.get("pad_rev_override"):
+                        state["user_throttle"] = 0.0
+                        state["user_steer"] = 0.0
+                elif not state.get("brake") and not state.get("pad_rev_override"):
+                    state["user_throttle"] = float(cres.throttle)
+                    state["user_steer"] = float(cres.steer)
         frames += 1
         now = time.monotonic()
         if now - last_hz_t >= 1.0:
@@ -584,23 +899,31 @@ def control_loop(stop_evt: threading.Event) -> None:
                     state["user_steer"] = 0.0
 
             # ±90% pre-clip; driver still applies L/R endstop %
-            # Soft stick deadband — kills micro A/D / vision noise → false servo hops
-            if abs(user_s) < 0.06:
+            # Manual stick deadband only — MUST NOT apply in LINE/COLOR (tick / search)
+            if mode == "manual" and abs(user_s) < 0.06:
                 user_s = 0.0
             steer_cmd = 0.0 if stop_lock else max(-STEER_LIMIT, min(STEER_LIMIT, user_s))
             if stop_lock:
                 thr = 0.0
             elif mode == "line":
-                # Vision already outputs 0.70..1.00 or 0; floor power slider at 70%
+                # MAN power slider = ceiling; vision intent maps into [floor..ceiling]
                 if abs(user_t) < 0.05:
                     thr = 0.0
                 else:
-                    ceiling = max(LINE_POWER_FLOOR, min(1.0, power))
-                    # user_t in [0.7, 1.0] → map into [0.7, ceiling]
-                    span = max(1e-6, 1.0 - LINE_POWER_FLOOR)
-                    t_norm = (min(1.0, max(LINE_POWER_FLOOR, abs(user_t))) - LINE_POWER_FLOOR) / span
-                    mag = LINE_POWER_FLOOR + t_norm * (ceiling - LINE_POWER_FLOOR)
+                    ceiling = max(0.1, min(1.0, power))
+                    floor = min(LINE_POWER_FLOOR, ceiling)
+                    span = max(1e-6, 1.0 - floor)
+                    t_norm = (min(1.0, max(floor, abs(user_t))) - floor) / span
+                    mag = floor + t_norm * (ceiling - floor)
                     thr = mag if user_t > 0 else -mag
+            elif mode == "color":
+                # MAN power slider; vision ±intent (−1..+1)
+                if abs(user_t) < 0.05:
+                    thr = 0.0
+                else:
+                    thr = (1.0 if user_t > 0 else -1.0) * max(0.1, min(1.0, power)) * min(
+                        1.0, abs(user_t)
+                    )
             else:
                 thr = max(-1.0, min(1.0, user_t * power))
                 steer_cmd = max(-STEER_LIMIT, min(STEER_LIMIT, steer_cmd))
@@ -618,17 +941,27 @@ def control_loop(stop_evt: threading.Event) -> None:
 
             # Pause actuator I2C while chirp holds the bus.
             if car is not None and not held:
-                # Write servo only on real change — never spam center every tick
-                # (old `abs(cmd)<1e-6` rewrite @50Hz caused false twitches)
+                # Fine write eps so LINE/COLOR turns are smooth
                 prev = state.get("_last_steer_written")
-                if prev is None or abs(steer_cmd - float(prev)) >= 0.05:
+                write_eps = 0.012 if mode in ("line", "color") else 0.04
+                if prev is None or abs(steer_cmd - float(prev)) >= write_eps:
                     car.set_steering_percent(steer_cmd)
                     state["_last_steer_written"] = float(steer_cmd)
+                # Throttle: skip no-op I2C (constant rewrite @50Hz = motor tick-tick)
+                prev_thr = state.get("_last_thr_written")
+                thr_eps = 0.03
+                thr_changed = (
+                    prev_thr is None
+                    or abs(float(thr) - float(prev_thr)) >= thr_eps
+                    or (abs(thr) < 0.05) != (abs(float(prev_thr)) < 0.05)
+                )
                 if stop_lock:
-                    car.hard_brake()
-                else:
-                    # Driver hard-brakes on FWD↔REV and on release before coast
+                    if thr_changed or prev_thr is None or abs(float(prev_thr)) > 0.01:
+                        car.hard_brake()
+                        state["_last_thr_written"] = 0.0
+                elif thr_changed:
                     car.set_throttle_percent(thr)
+                    state["_last_thr_written"] = float(thr)
 
         now = time.monotonic()
         if not held:
@@ -701,6 +1034,128 @@ def run_sound_chirp() -> dict:
         return {"ok": True, **used}
     except Exception as exc:
         logging.exception("sound chirp failed")
+        return {"ok": False, "error": str(exc)}
+    finally:
+        try:
+            os.remove(HOLD_LOCK)
+        except FileNotFoundError:
+            pass
+        _sound_busy.release()
+
+
+def _steer_for_side(side: str) -> float:
+    if side == "left":
+        return float(PiRacerDRV8870.STEER_LEFT_MAX)
+    return float(-PiRacerDRV8870.STEER_RIGHT_MAX)
+
+
+def _drive_segment(steer: float, thr: float, duration: float) -> None:
+    """Set steer, drive thr for duration, hard-brake. Caller holds HOLD_LOCK."""
+    assert car is not None
+    with car_lock:
+        car.set_steering_percent(steer)
+    time.sleep(0.12)
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < duration:
+        with car_lock:
+            car.set_steering_percent(steer)
+            car.set_throttle_percent(thr)
+        time.sleep(0.02)
+    with car_lock:
+        car.hard_brake()
+
+
+def _turn_pause() -> None:
+    time.sleep(TURN_PAUSE_S)
+
+
+def _star_legs_for_side(start_side: str, thr: float) -> tuple[tuple[str, float], ...]:
+    """Одна зірочка = 90°. Старт left: L↑ R↓ L↑ R↓; right: R↑ L↓ R↑ L↓."""
+    other = "right" if start_side == "left" else "left"
+    return (
+        (start_side, thr),
+        (other, -thr),
+        (start_side, thr),
+        (other, -thr),
+    )
+
+
+def _run_star_once(start_side: str, leg_s: float, thr: float) -> float:
+    """Одна 90° зірочка. Повертає сумарний час ніжок (без пауз)."""
+    total = 0.0
+    for i, (leg_side, leg_thr) in enumerate(_star_legs_for_side(start_side, thr)):
+        if i > 0:
+            _turn_pause()
+        _drive_segment(_steer_for_side(leg_side), leg_thr, leg_s)
+        total += leg_s
+    return total
+
+
+def run_turn_test(degrees: int, side: str = "left", pattern: str = "arc") -> dict:
+    """Розворот зірочкою. Еталон: 1 зірочка = 90° (підтверджено на підлозі).
+
+    180/270/360 = 2/3/4 зірочки підряд. Сторона = з якого боку стартуємо.
+    pattern=star — те саме, що ←90° (одна зірочка left).
+    Потужність = MAN slider.
+    """
+    pattern = str(pattern or "arc").strip().lower()
+    if pattern not in ("arc", "star"):
+        return {"ok": False, "error": "pattern must be arc|star"}
+    side = "left" if str(side).lower() not in ("right", "r") else "right"
+    if pattern == "star":
+        degrees = 90
+        side = "left"
+    if degrees not in TURN_DEGREES:
+        return {"ok": False, "error": f"deg must be one of {TURN_DEGREES}"}
+    repeats = max(1, int(degrees // 90))
+    if not _sound_busy.acquire(blocking=False):
+        return {"ok": False, "error": "busy"}
+    try:
+        if car is None:
+            return {"ok": False, "error": "no car"}
+        with car_lock:
+            s_per_90 = float(state.get("turn_s_per_90") or TURN_S_PER_90)
+            thr = max(0.1, min(1.0, float(state.get("power") or DEFAULT_POWER)))
+            state["ai_running"] = False
+            state["user_throttle"] = 0.0
+            state["user_steer"] = 0.0
+            state["brake"] = True
+        with open(HOLD_LOCK, "w", encoding="utf-8") as f:
+            f.write(f"turn-test starx{repeats} {degrees} {side}\n")
+        time.sleep(0.1)
+        with car_lock:
+            car.hard_brake()
+
+        leg_s = max(0.2, s_per_90 * 0.5)
+        total = 0.0
+        for n in range(repeats):
+            if n > 0:
+                _turn_pause()
+            total += _run_star_once(side, leg_s, thr)
+
+        with car_lock:
+            car.hard_brake()
+            time.sleep(0.2)
+            car.set_steering_percent(0.0)
+            state["brake"] = False
+            state["user_throttle"] = 0.0
+            state["user_steer"] = 0.0
+            state["_last_thr_written"] = 0.0
+            state["_last_steer_written"] = 0.0
+        return {
+            "ok": True,
+            "pattern": "star",
+            "deg": degrees,
+            "side": side,
+            "stars": repeats,
+            "pivots": repeats * 4,
+            "duration_s": round(total, 3),
+            "turn_s_per_90": s_per_90,
+            "leg_s": leg_s,
+            "power": thr,
+        }
+    except Exception as exc:
+        logging.exception("turn test failed")
         return {"ok": False, "error": str(exc)}
     finally:
         try:
@@ -808,6 +1263,17 @@ class Handler(server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
 
+        if path == "/settings":
+            body = json.dumps(settings_payload()).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
         if path == "/status":
             with car_lock:
                 payload = {
@@ -816,6 +1282,8 @@ class Handler(server.BaseHTTPRequestHandler):
                     "batt_pct": state.get("batt_pct"),
                     "mode": state.get("mode"),
                     "power": state.get("power"),
+                    "ai_running": bool(state.get("ai_running")),
+                    "cam": _cam_public_unlocked(),
                     "brake": bool(state.get("brake")),
                     "line_ok": bool(state.get("line_ok")),
                     "line_seen": bool(state.get("line_seen")),
@@ -823,6 +1291,15 @@ class Handler(server.BaseHTTPRequestHandler):
                     "line_curve": state.get("line_curve"),
                     "line_angle": state.get("line_angle"),
                     "line_box": state.get("line_box"),
+                    "color_ok": bool(state.get("color_ok")),
+                    "color_seen": bool(state.get("color_seen")),
+                    "color_area": state.get("color_area"),
+                    "color_err": state.get("color_err"),
+                    "color_box": state.get("color_box"),
+                    "color_phase": state.get("color_phase"),
+                    "search_side": state.get("search_side"),
+                    "color": dict(state.get("color") or color_follow.default_color_cfg()),
+                    "line": dict(state.get("line") or line_follow.default_line_cfg()),
                     "vision_hz": state.get("vision_hz"),
                     "t": state.get("actual_throttle"),
                     "s": state.get("actual_steer"),
@@ -938,6 +1415,26 @@ class Handler(server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if parsed.path == "/turn/test":
+            deg = 90
+            side = "left"
+            pattern = "arc"
+            if isinstance(payload, dict):
+                try:
+                    deg = int(payload.get("deg", 90))
+                except Exception:
+                    deg = 90
+                side = str(payload.get("side", "left"))
+                pattern = str(payload.get("pattern", "arc"))
+            out = run_turn_test(deg, side, pattern)
+            body = json.dumps(out).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_error(404)
 
     def _handle_websocket(self) -> None:
@@ -973,6 +1470,10 @@ class Handler(server.BaseHTTPRequestHandler):
                         payload.get("type") == "settings"
                         or "mode" in payload
                         or "power" in payload
+                        or "cam" in payload
+                        or "color" in payload
+                        or "line" in payload
+                        or "ai_running" in payload
                     ):
                         apply_settings_patch(payload)
                     continue
@@ -1024,15 +1525,22 @@ def main() -> None:
     state["batt_pct"] = battery_percent()
     oled_draw(oled_status_lines())
 
+    global picam2_ref
+    cam0 = dict(state.get("cam") or _default_cam())
     picam2 = Picamera2()
+    picam2_ref = picam2
     cfg = picam2.create_video_configuration(
-        main={"size": (CAM_W, CAM_H), "format": "RGB888"},
-        controls={"FrameRate": CAM_FPS},
+        main={"size": (int(cam0["w"]), int(cam0["h"])), "format": "BGR888"},
+        controls={"FrameRate": float(cam0["fps"])},
         buffer_count=2,
         transform=Transform(hflip=True, vflip=True),
     )
     picam2.configure(cfg)
     picam2.start()
+    try:
+        _apply_cam_controls(picam2, cam0)
+    except Exception:
+        logging.exception("initial cam controls failed")
 
     stop_evt = threading.Event()
     threading.Thread(target=camera_loop, args=(picam2, stop_evt), daemon=True).start()
@@ -1040,12 +1548,14 @@ def main() -> None:
     threading.Thread(target=control_loop, args=(stop_evt,), daemon=True).start()
 
     logging.info(
-        "floor app http://%s:%s/ cam=%sx%s@%s mode=%s",
+        "floor app http://%s:%s/ cam=%sx%s@%s zoom=%.1f q=%s mode=%s",
         state["ip"],
         PORT,
-        CAM_W,
-        CAM_H,
-        CAM_FPS,
+        cam0["w"],
+        cam0["h"],
+        cam0["fps"],
+        cam0["zoom"],
+        cam0["quality"],
         state["mode"],
     )
     try:

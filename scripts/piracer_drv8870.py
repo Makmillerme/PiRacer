@@ -58,6 +58,7 @@ class PiRacerDRV8870:
         self._brake_until = 0.0
         self._soft_until = 0.0
         self._soft_sign = 0
+        self._last_motor_cmd = None  # float duty, or "brake" / "coast"
         if self.steer is not None:
             # Re-assert servo PCA settings after motor chip init on shared I2C.
             self.steer.frequency = 50
@@ -129,11 +130,21 @@ class PiRacerDRV8870:
     def _pwm_brake(self) -> None:
         self.motor.channels[self.CH_S3].duty_cycle = PWM_MAX
         self.motor.channels[self.CH_S4].duty_cycle = PWM_MAX
+        self._last_motor_cmd = "brake"
+
+    def _motor_cmd_unchanged(self, cmd) -> bool:
+        last = self._last_motor_cmd
+        if last is None or type(last) is not type(cmd):
+            return False
+        if isinstance(cmd, float) and isinstance(last, float):
+            return abs(last - cmd) < 0.02
+        return last == cmd
 
     def set_throttle_percent(self, value: float, *, raw: bool = False) -> None:
         """value -1..+1. Release = hold brake; FWD↔REV = full stop then soft start.
 
         raw=True: direct PWM for motor-as-speaker dither (no reverse interlock).
+        Skips redundant I2C PWM writes (50Hz spam caused motor tick-tick).
         """
         value = max(-1.0, min(1.0, float(value)))
         if raw:
@@ -146,6 +157,7 @@ class PiRacerDRV8870:
                 self.coast()
             else:
                 self._apply_motor_pwm(value)
+                self._last_motor_cmd = float(value)
             return
 
         now = time.monotonic()
@@ -153,7 +165,8 @@ class PiRacerDRV8870:
 
         # Mandatory brake window (direction change) — ignore drive until done
         if now < self._brake_until:
-            self._pwm_brake()
+            if not self._motor_cmd_unchanged("brake"):
+                self._pwm_brake()
             self._drive_sign = 0
             return
 
@@ -167,9 +180,10 @@ class PiRacerDRV8870:
             self._drive_sign = 0
             return
 
-        # Idle / release W|S — keep short-brake so car stops sharply (no coast roll)
+        # Idle / release W|S — short-brake once (do not re-write every control tick)
         if sign == 0:
-            self._pwm_brake()
+            if not self._motor_cmd_unchanged("brake"):
+                self._pwm_brake()
             self._drive_sign = 0
             self._soft_until = 0.0
             self._soft_sign = 0
@@ -186,17 +200,24 @@ class PiRacerDRV8870:
             self._soft_until = 0.0
             self._soft_sign = 0
 
-        self._apply_motor_pwm(sign * mag)
+        applied = float(sign * mag)
+        if self._motor_cmd_unchanged(applied):
+            self._drive_sign = sign
+            return
+        self._apply_motor_pwm(applied)
+        self._last_motor_cmd = applied
         self._drive_sign = sign
 
     def coast(self) -> None:
         """Both INx low → coast (freewheel)."""
         self.motor.channels[self.CH_S3].duty_cycle = 0
         self.motor.channels[self.CH_S4].duty_cycle = 0
+        self._last_motor_cmd = "coast"
 
     def hard_brake(self) -> None:
         """Both INx high on DRV8870 → short-brake / lock wheels."""
-        self._pwm_brake()
+        if not self._motor_cmd_unchanged("brake"):
+            self._pwm_brake()
         self._drive_sign = 0
         self._soft_until = 0.0
         self._soft_sign = 0

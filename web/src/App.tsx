@@ -3,10 +3,15 @@ import { PadButton } from './components/PadButton'
 import { SettingsSheet } from './components/SettingsSheet'
 import { useDrive } from './hooks/useDrive'
 import { useFullscreen } from './hooks/useFullscreen'
-import { driveModeLabel, type DriveMode } from './lib/drive'
+import {
+  driveModeLabel,
+  type ColorSettings,
+  type DriveMode,
+  type LineSettings,
+} from './lib/drive'
 
 function asDriveMode(m: string | undefined): DriveMode | undefined {
-  if (m === 'manual' || m === 'line') return m
+  if (m === 'manual' || m === 'color' || m === 'line') return m
   return undefined
 }
 
@@ -16,7 +21,22 @@ type NetInfo = {
   ssid: string
   mode?: string
   power?: number
+  cam?: {
+    w: number
+    h: number
+    fps: number
+    quality: number
+    zoom: number
+    sizes?: { w: number; h: number; label: string }[]
+    fps_choices?: number[]
+  }
   line_ok?: boolean
+  color_ok?: boolean
+  color_phase?: string
+  color_area?: number
+  ai_running?: boolean
+  color?: ColorSettings
+  line?: LineSettings
   vision_hz?: number
   steer_lock?: 'left' | 'right' | null
 }
@@ -31,7 +51,7 @@ export default function App() {
     ssid: '…',
   })
   const [pressedUi, setPressedUi] = useState<Record<string, boolean>>({})
-  const streamNonce = 0
+  const [streamNonce] = useState(() => Date.now())
 
   const setStatus = drive.setStatus
   const applyShared = drive.applyShared
@@ -43,15 +63,34 @@ export default function App() {
         const j = (await r.json()) as NetInfo
         setNet(j)
         applyShared({
-          power: j.power,
+          // while settings open, skip power/cam to avoid fighting sliders
+          power: sheetOpen ? undefined : j.power,
           mode: asDriveMode(j.mode),
+          ai_running: j.ai_running,
+          cam: sheetOpen ? undefined : j.cam,
+          color: sheetOpen ? undefined : j.color,
+          line: sheetOpen ? undefined : j.line,
         })
         if (!sheetOpen) {
           const bits: string[] = []
           bits.push(driveModeLabel(asDriveMode(j.mode) || 'manual'))
           bits.push(`${Math.round((j.power || 0) * 100)}%`)
+          if (j.cam?.w && j.cam?.h) {
+            bits.push(`${j.cam.w}×${j.cam.h}@${j.cam.fps || '?'}`)
+          }
+          if (j.mode === 'line' || j.mode === 'color') {
+            bits.push(j.ai_running ? 'RUN' : 'armed')
+          }
           if (j.mode === 'line') {
             bits.push(j.line_ok ? 'смуга OK' : 'смуга LOST')
+            if (j.vision_hz != null) bits.push(`${Math.round(j.vision_hz)}Hz`)
+          }
+          if (j.mode === 'color') {
+            bits.push(
+              j.color_ok
+                ? `слід a=${(j.color_area ?? 0).toFixed(3)}`
+                : j.color_phase || 'idle',
+            )
             if (j.vision_hz != null) bits.push(`${Math.round(j.vision_hz)}Hz`)
           }
           setStatus(bits.join(' · '))
@@ -188,10 +227,19 @@ export default function App() {
         onClose={() => setSheetOpen(false)}
         power={drive.power}
         setPower={drive.setPower}
+        commitPower={drive.commitPower}
         mode={drive.mode}
         setMode={drive.setMode}
+        aiRunning={drive.aiRunning}
+        setAiRunning={drive.setAiRunning}
         sound={drive.sound}
         saveSound={drive.saveSound}
+        cam={drive.cam}
+        saveCam={drive.saveCam}
+        color={drive.color}
+        saveColor={drive.saveColor}
+        line={drive.line}
+        saveLine={drive.saveLine}
         onStatus={drive.setStatus}
       />
     </div>
