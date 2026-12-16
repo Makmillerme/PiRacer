@@ -1,0 +1,16 @@
+[Unit]
+Description=PiRacer Wi-Fi signal roam
+After=NetworkManager.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=piracer
+WorkingDirectory=/home/piracer/piracer_app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/piracer/piracer_app/wifi_signal_roam.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

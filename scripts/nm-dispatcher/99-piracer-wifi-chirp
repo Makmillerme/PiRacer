@@ -1,0 +1,37 @@
+#!/bin/sh
+# NetworkManager dispatcher: chirp motors when wlan0 comes up.
+IFACE="$1"
+ACTION="$2"
+
+[ "$IFACE" = "wlan0" ] || exit 0
+[ "$ACTION" = "up" ] || exit 0
+
+# Debounce rapid up events
+LOCK=/run/piracer-wifi-chirp.lock
+if [ -f "$LOCK" ]; then
+  now=$(date +%s)
+  prev=$(cat "$LOCK" 2>/dev/null || echo 0)
+  delta=$((now - prev))
+  [ "$delta" -lt 25 ] && exit 0
+fi
+echo "$(date +%s)" > "$LOCK" 2>/dev/null || true
+
+export HOME=/home/piracer
+export PYTHONUNBUFFERED=1
+LOG=/home/piracer/piracer_app/wifi_connect_chirp.log
+
+# Wait until floor_app finishes boot self-test and serves /sound
+i=0
+while [ "$i" -lt 90 ]; do
+  if curl -sf -m 2 -X POST http://127.0.0.1:8088/sound/test >>"$LOG" 2>&1; then
+    echo "$(date -Is) dispatcher: chirp via floor OK" >>"$LOG"
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+
+# Fallback: direct script (motors_only)
+/sbin/runuser -u piracer -- /usr/bin/python3 /home/piracer/piracer_app/wifi_connect_chirp.py \
+  >>"$LOG" 2>&1 || true
+exit 0

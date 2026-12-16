@@ -1,0 +1,22 @@
+# Local secrets — never commit
+secrets/
+captures/
+*.pem
+*.key
+.id_rsa*
+.env
+.env.*
+
+# Build / deps / local tooling
+web/node_modules/
+web/dist/
+RaspberyPiImage/
+.serena/
+.cursor/
+__pycache__/
+*.pyc
+*.pyo
+scripts/_*.py
+*.log
+.DS_Store
+Thumbs.db

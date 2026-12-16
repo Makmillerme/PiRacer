@@ -1,0 +1,17 @@
+[Unit]
+Description=PiRacer floor app (boot self-test + OLED + stream :8088)
+After=NetworkManager.service network-online.target piracer-wifi-roam.service
+Wants=network-online.target piracer-wifi-roam.service
+
+[Service]
+Type=simple
+User=piracer
+Group=piracer
+WorkingDirectory=/home/piracer/piracer_app
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/piracer/piracer_app/floor_app.py
+Restart=on-failure
+RestartSec=8
+
+[Install]
+WantedBy=multi-user.target
